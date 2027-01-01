@@ -109,6 +109,10 @@ class RankedChunk:
     text: str
     excerpt: str
     score: int
+    # Persisted chunk id when the caller has one, so the retrieval
+    # log can name the exact chunk (issue #150). Optional: pure
+    # ranking callers without a database row leave it unset.
+    chunk_id: str | None = None
 
 
 def decode_pdf_data_url(data_url: str, filename: str | None = None) -> bytes:
@@ -205,17 +209,20 @@ def excerpt_for(text: str, question: str, *, limit: int = 320) -> str:
 
 
 def rank_chunks(
-    chunks: list[tuple[str, int, str]], question: str, *, limit: int = 4
+    chunks: list[tuple], question: str, *, limit: int = 4
 ) -> list[RankedChunk]:
-    """Rank ``(filename, page_number, text)`` chunks by keyword overlap.
+    """Rank ``(filename, page_number, text[, chunk_id])`` chunks.
 
-    A question with no usable terms (for example, "resuma") falls back to
-    the first chunks in document order, so a summary request still receives
-    grounded excerpts instead of an empty context.
+    Ranking is by keyword overlap. A question with no usable terms
+    (for example, "resuma") falls back to the first chunks in
+    document order, so a summary request still receives grounded
+    excerpts instead of an empty context.
     """
     terms = _terms(question)
     ranked: list[RankedChunk] = []
-    for filename, page_number, text in chunks:
+    for chunk in chunks:
+        filename, page_number, text = chunk[0], chunk[1], chunk[2]
+        chunk_id = str(chunk[3]) if len(chunk) > 3 and chunk[3] else None
         if not text or text.startswith("[Página visual"):
             continue
         normalized = _normalize(text)
@@ -229,6 +236,7 @@ def rank_chunks(
                 text=text,
                 excerpt=excerpt_for(text, question),
                 score=score,
+                chunk_id=chunk_id,
             )
         )
     if terms:
