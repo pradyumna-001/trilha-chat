@@ -38,6 +38,7 @@ def test_taxonomy_matches_claude_minimum_list():
         "memory_deleted",
         "memory_extraction_discarded",
         "rate_limit_exceeded",
+        "response_classified",
     )
 
 

@@ -73,6 +73,7 @@ from app.services.images import (
     ValidatedImage,
     validate_image_data_url,
 )
+from app.services.retrieval_eval import build_retrieval_log, retrieved_fact_entry
 from app.services.title import provisional_title, schedule_title_after_first_reply
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -437,7 +438,7 @@ async def _load_document_context(
     if not documents:
         return [], [], False
 
-    tuples: list[tuple[str, int, str]] = []
+    tuples: list[tuple] = []
     for document in documents:
         for chunk in document.chunks or []:
             tuples.append(
@@ -445,6 +446,7 @@ async def _load_document_context(
                     str(document.filename),
                     int(chunk.page_number),
                     str(chunk.text_content or ""),
+                    str(chunk.id),
                 )
             )
     ranked = rank_chunks(tuples, question, limit=4)
@@ -1259,6 +1261,22 @@ async def _stream_turn_response(
         user_cancelled = False
         memory_ids_injected: list[str] = []
         memory_tokens_estimated = 0
+        # Issue #150: retrieved facts (ids/scores) logged with the
+        # final answer. Document chunks are ranked before the
+        # stream starts; memory entries fill in during the turn.
+        memory_retrieved: list[dict[str, Any]] = []
+        memory_retrieval_failed = False
+        document_retrieved: list[dict[str, Any]] = [
+            retrieved_fact_entry(
+                source="document",
+                fact_id=chunk.chunk_id
+                or f"document-page-{chunk.page_number}",
+                score=chunk.score,
+                rank=rank,
+                extra={"page_number": chunk.page_number},
+            )
+            for rank, chunk in enumerate(ranked_chunks, start=1)
+        ]
         pending_title_kwargs: dict[str, Any] | None = None
         pending_memory_kwargs: dict[str, Any] | None = None
 
@@ -1483,6 +1501,21 @@ async def _stream_turn_response(
                     "turn_key": turn_key,
                     "message_id": assistant_message_id,
                     "response_chars": len(full_response),
+                    # Issue #150: the retrieved facts that were in
+                    # front of the model, logged alongside the
+                    # final answer (message_id above) so a wrong
+                    # answer classifies retrieval vs generation
+                    # from this event alone. Always present, even
+                    # when retrieval returned nothing: an empty
+                    # log is evidence, a missing one is not.
+                    "retrieval_log": build_retrieval_log(
+                        memory_retrieved + document_retrieved,
+                        status=(
+                            "memory_retrieval_failed"
+                            if memory_retrieval_failed
+                            else "completed"
+                        ),
+                    ),
                     **(
                         {
                             "memory_ids_injected": memory_ids_injected,
@@ -1628,7 +1661,9 @@ async def _stream_turn_response(
                     ] + state["messages"]
                     memory_ids_injected = memory_block.memory_ids
                     memory_tokens_estimated = memory_block.estimated_tokens
+                    memory_retrieved = memory_block.retrieved
             except Exception:  # noqa: BLE001 - memory must not break chat
+                memory_retrieval_failed = True
                 logger.warning(
                     "memory_retrieval_failed conversation=%s",
                     conv_id,

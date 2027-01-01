@@ -18,11 +18,13 @@ from typing import Any, Iterable
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import AuditEvent
+from app.services.retrieval_eval import aggregate_review_metadata
 
 # CLAUDE.md §6.6 minimum taxonomy (issue #14 title says 17; the list
 # itself carries 18 names including deploy_health_checked), plus the
-# four memory events added by issue #69 (ADR 046) and the
-# rate-limit event added by issue #102.
+# four memory events added by issue #69 (ADR 046), the rate-limit
+# event added by issue #102 and the review-classification event
+# added by issue #150.
 AUDIT_TAXONOMY: tuple[str, ...] = (
     "conversation_created",
     "message_sent",
@@ -47,6 +49,7 @@ AUDIT_TAXONOMY: tuple[str, ...] = (
     "memory_deleted",
     "memory_extraction_discarded",
     "rate_limit_exceeded",
+    "response_classified",
 )
 
 _TOOL_TERMINAL = {"tool_call_succeeded", "tool_call_failed", "tool_call_denied"}
@@ -147,6 +150,15 @@ def _summary(event: AuditEvent) -> str:
         return "Memória apagada pelo usuário"
     if name == "memory_extraction_discarded":
         return "Candidato de memória descartado"
+    if name == "response_classified":
+        layer = meta.get("classification")
+        if layer == "retrieval":
+            return "Resposta classificada: erro de recuperação"
+        if layer == "generation":
+            return "Resposta classificada: erro de geração"
+        if layer == "correct":
+            return "Resposta classificada: correta"
+        return "Resposta classificada"
     if meta.get("turn_key"):
         return f"Evento {name} do turno"
     return f"Evento {name}"
@@ -243,6 +255,24 @@ def reconstruct_flow(events: Iterable[AuditEvent]) -> dict[str, Any]:
         e.cost_cents or 0 for e in ordered if e.event_name == "credit_settled"
     )
     taxonomy_present = [name for name in AUDIT_TAXONOMY if counts.get(name)]
+    # Issue #150: how many responses carry a retrieval log, and how
+    # reviewed responses split retrieval vs generation (latest
+    # classification per response), so the dominant failure layer
+    # is visible from the reconstruction alone.
+    logged_responses = sum(
+        1
+        for event in ordered
+        if event.event_name == "message_completed"
+        and isinstance(_metadata(event).get("retrieval_log"), dict)
+    )
+    retrieval_eval = aggregate_review_metadata(
+        (
+            _metadata(event)
+            for event in ordered
+            if event.event_name == "response_classified"
+        ),
+        logged_responses=logged_responses,
+    )
     return {
         "event_count": len(ordered),
         "complete": bool(ordered) and not dangling,
@@ -252,6 +282,7 @@ def reconstruct_flow(events: Iterable[AuditEvent]) -> dict[str, Any]:
         "taxonomy_missing": [n for n in AUDIT_TAXONOMY if not counts.get(n)],
         "total_tokens": total_tokens,
         "total_cost_cents": total_cost,
+        "retrieval_eval": retrieval_eval,
         "sources": sources,
         "correlations": correlations,
         "steps": steps,

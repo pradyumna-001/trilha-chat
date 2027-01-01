@@ -23,6 +23,10 @@ from app.api.deps import get_current_manager
 from app.db.models import AuditEvent, Conversation, Message, Share
 from app.db.session import get_db
 from app.services.audit import reconstruct_flow
+from app.services.retrieval_eval import (
+    aggregate_review_metadata,
+    classify_from_metadata,
+)
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -346,4 +350,151 @@ async def get_conversation_audit_reconstruction(
     return {
         "conversation_id": conversation_id,
         **reconstruct_flow(events.scalars().all()),
+    }
+
+
+class ResponseReviewIn(BaseModel):
+    """One labeled review of a completed response (issue #150).
+
+    The reviewer names the response by ``turn_key`` or assistant
+    ``message_id`` (both are in the completion audit metadata),
+    the fact ids that should have been retrieved, and whether the
+    answer was correct. The classification itself is derived from
+    the logged retrieval facts, never from the request body.
+    """
+
+    turn_key: str | None = None
+    message_id: str | None = None
+    expected_fact_ids: List[str] = []
+    answer_correct: bool
+
+
+async def _conversation_events(
+    db: AsyncSession, conversation_id: str
+) -> list[AuditEvent]:
+    events = await db.execute(
+        select(AuditEvent)
+        .where(AuditEvent.conversation_id == conversation_id)
+        .order_by(AuditEvent.created_at)
+    )
+    return list(events.scalars().all())
+
+
+def _retrieval_eval_aggregate(events: list[AuditEvent]) -> dict:
+    logged = sum(
+        1
+        for event in events
+        if event.event_name == "message_completed"
+        and isinstance(
+            (event.event_metadata or {}).get("retrieval_log"), dict
+        )
+    )
+    return aggregate_review_metadata(
+        (
+            event.event_metadata
+            for event in events
+            if event.event_name == "response_classified"
+        ),
+        logged_responses=logged,
+    )
+
+
+@router.post("/{conversation_id}/audit/reviews")
+async def review_conversation_response(
+    conversation_id: str,
+    body: ResponseReviewIn,
+    request: Request,
+    current_user = Depends(get_current_manager),
+    db: AsyncSession = Depends(get_db),
+):
+    """Classify one response retrieval vs generation (issue #150).
+
+    Reads the retrieved facts from the response's own
+    ``message_completed`` audit event, derives the classification,
+    appends a ``response_classified`` audit event (re-reviewing
+    the same response supersedes it in the aggregate), and
+    returns the classification plus the conversation aggregate.
+    Owner-only, like the rest of the audit surface.
+    """
+    user_id = str(current_user.id)
+    await _owned_conversation_or_404(db, conversation_id, user_id)
+    if not body.turn_key and not body.message_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="turn_key or message_id is required",
+        )
+
+    events = await _conversation_events(db, conversation_id)
+    completion = None
+    for event in events:
+        if event.event_name != "message_completed":
+            continue
+        meta = event.event_metadata or {}
+        if body.turn_key and meta.get("turn_key") == body.turn_key:
+            completion = event
+        elif body.message_id and meta.get("message_id") == body.message_id:
+            completion = event
+    if completion is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="completed response not found",
+        )
+
+    meta = completion.event_metadata or {}
+    result = classify_from_metadata(
+        meta,
+        expected_fact_ids=body.expected_fact_ids,
+        answer_correct=body.answer_correct,
+    )
+    db.add(
+        AuditEvent(
+            event_name="response_classified",
+            user_id=user_id,
+            conversation_id=conversation_id,
+            correlation_id=completion.correlation_id,
+            status="succeeded",
+            event_metadata={
+                **result,
+                "completion_status": completion.status,
+                "turn_key": meta.get("turn_key"),
+                "message_id": meta.get("message_id"),
+                "retrieval_log_status": (
+                    (meta.get("retrieval_log") or {}).get("status")
+                    if isinstance(meta.get("retrieval_log"), dict)
+                    else None
+                ),
+            },
+        )
+    )
+    await db.commit()
+
+    events = await _conversation_events(db, conversation_id)
+    return {
+        "conversation_id": conversation_id,
+        "turn_key": meta.get("turn_key"),
+        "message_id": meta.get("message_id"),
+        **result,
+        "aggregate": _retrieval_eval_aggregate(events),
+    }
+
+
+@router.get("/{conversation_id}/audit/retrieval-eval")
+async def get_conversation_retrieval_eval(
+    conversation_id: str,
+    current_user = Depends(get_current_manager),
+    db: AsyncSession = Depends(get_db),
+):
+    """Aggregate retrieval vs generation counts (issue #150).
+
+    ``logged_responses`` counts completions carrying a retrieval
+    log; the classification counts cover reviewed responses
+    (latest review per response), with the dominant failure layer
+    named so it is visible before ranking or prompt changes.
+    """
+    user_id = str(current_user.id)
+    await _owned_conversation_or_404(db, conversation_id, user_id)
+    events = await _conversation_events(db, conversation_id)
+    return {
+        "conversation_id": conversation_id,
+        **_retrieval_eval_aggregate(events),
     }

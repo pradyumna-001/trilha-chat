@@ -43,7 +43,7 @@ import logging
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from openai import AsyncOpenAI
@@ -61,6 +61,7 @@ from app.db.models import (
 )
 from app.db.session import session_scope
 from app.services import credits
+from app.services.retrieval_eval import retrieved_fact_entry
 
 logger = logging.getLogger(__name__)
 
@@ -180,11 +181,18 @@ class ExtractionOutcome:
 
 @dataclass(frozen=True)
 class MemoryBlock:
-    """Budgeted injection block plus what actually entered it."""
+    """Budgeted injection block plus what actually entered it.
+
+    ``retrieved`` carries one audit-ready entry per injected fact
+    (id, ranking score, rank, category, fact hash — never fact
+    text) so a wrong answer can be classified retrieval vs
+    generation from the log alone (issue #150).
+    """
 
     block: str | None
     memory_ids: list[str]
     estimated_tokens: int
+    retrieved: list[dict] = field(default_factory=list)
 
 
 def normalize_fact(text: str) -> str:
@@ -292,14 +300,16 @@ def parse_extraction(raw: str | None) -> list[MemoryCandidate]:
     return candidates
 
 
-def rank_memories(
+def rank_memories_with_scores(
     memories: list[Memory], query: str, *, now: datetime | None = None
-) -> list[Memory]:
-    """Rank active memories for one user message.
+) -> list[tuple[Memory, float]]:
+    """Rank active memories, keeping each ranking score (#150).
 
     Intent heuristics (MAGMA-lite): entity match boosts hard, WHEN
     questions boost recency, otherwise lexical cosine decides.
-    Ties break toward the newest fact.
+    Ties break toward the newest fact. The score is the ranking
+    value itself (cosine + boosts), logged per response so the
+    retrieval layer can be judged before it is changed.
     """
     reference = now or datetime.now(timezone.utc)
     query_tokens = _tokens(query)
@@ -323,17 +333,37 @@ def rank_memories(
         value += (0.5 if when_question else 0.1) * recency
         return value, created.timestamp()
 
-    return sorted(memories, key=score, reverse=True)
+    scored = [(memory, score(memory)) for memory in memories]
+    scored.sort(key=lambda item: item[1], reverse=True)
+    return [(memory, value) for memory, (value, _ts) in scored]
+
+
+def rank_memories(
+    memories: list[Memory], query: str, *, now: datetime | None = None
+) -> list[Memory]:
+    """Ranked memories without scores (see the scored variant)."""
+    return [
+        memory
+        for memory, _score in rank_memories_with_scores(
+            memories, query, now=now
+        )
+    ]
 
 
 def build_memory_block(
-    ranked: list[Memory], *, budget_tokens: int | None = None
+    ranked: list[Memory],
+    *,
+    budget_tokens: int | None = None,
+    scores: dict[str, float] | None = None,
 ) -> MemoryBlock:
     """Render ranked memories as a delimited, budgeted data block.
 
     The header/guard counts against the budget, so the injected
     text never exceeds it. Facts enter in rank order; the first
-    fact that would overflow ends the block.
+    fact that would overflow ends the block. Only facts that
+    actually enter the block are reported as retrieved: a fact
+    cut by the budget was not in front of the model, so a wrong
+    answer needing it classifies as retrieval (issue #150).
     """
     budget = budget_tokens or settings.MEMORY_BUDGET_TOKENS
     header = (
@@ -348,8 +378,9 @@ def build_memory_block(
     footer = "\n[/MEMÓRIA ENTRE CONVERSAS]"
     lines: list[str] = []
     included: list[str] = []
+    retrieved: list[dict] = []
     used = estimate_tokens(header + footer)
-    for memory in ranked:
+    for rank, memory in enumerate(ranked, start=1):
         created = memory.created_at
         stamp = (
             created.strftime("%d/%m/%Y") if isinstance(created, datetime) else "?"
@@ -360,12 +391,27 @@ def build_memory_block(
             break
         lines.append(line)
         included.append(str(memory.id))
+        retrieved.append(
+            retrieved_fact_entry(
+                source="memory",
+                fact_id=str(memory.id),
+                score=(scores or {}).get(str(memory.id)),
+                rank=rank,
+                extra={
+                    "category": memory.category,
+                    "fact_sha256": fact_sha256(memory.fact),
+                },
+            )
+        )
         used += cost
     if not lines:
         return MemoryBlock(block=None, memory_ids=[], estimated_tokens=0)
     block = header + "\n".join(lines) + footer
     return MemoryBlock(
-        block=block, memory_ids=included, estimated_tokens=estimate_tokens(block)
+        block=block,
+        memory_ids=included,
+        estimated_tokens=estimate_tokens(block),
+        retrieved=retrieved,
     )
 
 
@@ -387,7 +433,11 @@ async def load_memory_block(
     active = await load_active_memories(db, user_id)
     if not active:
         return MemoryBlock(block=None, memory_ids=[], estimated_tokens=0)
-    return build_memory_block(rank_memories(active, query))
+    scored = rank_memories_with_scores(active, query)
+    return build_memory_block(
+        [memory for memory, _score in scored],
+        scores={str(memory.id): score for memory, score in scored},
+    )
 
 
 async def list_memories(
