@@ -446,7 +446,7 @@ async def _load_document_context(
                     str(document.filename),
                     int(chunk.page_number),
                     str(chunk.text_content or ""),
-                    str(chunk.id),
+                    str(chunk.id) if getattr(chunk, "id", None) else None,
                 )
             )
     ranked = rank_chunks(tuples, question, limit=4)
